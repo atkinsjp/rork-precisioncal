@@ -170,11 +170,21 @@ nonisolated struct LipidDiscoveryOutput: Codable, Sendable {
 nonisolated final class AIService: Sendable {
     static let shared = AIService()
 
-    private let toolkitURL = "https://toolkit.rork.com"
+    /// Base URL comes from the build-time environment (toolkit v2). Falls back to the
+    /// standard Rork toolkit host when the env var is not injected.
+    private var toolkitURL: String {
+        let fromEnv = Config.EXPO_PUBLIC_TOOLKIT_URL
+        return fromEnv.isEmpty ? "https://toolkit.rork.com" : fromEnv
+    }
+
     private let model = "google/gemini-2.5-flash"
+    /// Gateway model fallbacks (toolkit v2): the gateway tries the primary model first,
+    /// then each fallback in order. All are vision-capable Gemini Flash language models
+    /// that accept the same request shape (image input, structured JSON output, seed).
     /// Fixed sampling seed shared by every analysis pass so identical images
     /// produce identical outputs (deterministic sampling, no generative drift).
     private static let deterministicSeed = 7
+    private static let fallbackModels = ["google/gemini-2.5-flash-lite", "google/gemini-3-flash"]
 
     @MainActor
     private static var secret: String { Config.EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY }
@@ -1564,10 +1574,16 @@ nonisolated final class AIService: Sendable {
     private static let maxAttempts = 3
 
     private func postChat(body: [String: Any]) async throws -> String {
+        // Attach gateway model fallbacks centrally so every AI feature (scan passes,
+        // barcode parsing, Ask Cal) survives a primary-model or provider outage.
+        var payload = body
+        if payload["providerOptions"] == nil {
+            payload["providerOptions"] = ["gateway": ["models": Self.fallbackModels]]
+        }
         var lastError: Error = AIError.serverError(0)
         for attempt in 0..<Self.maxAttempts {
             do {
-                return try await postChatOnce(body: body)
+                return try await postChatOnce(body: payload)
             } catch let error as AIError {
                 lastError = error
                 guard Self.isRetryable(error), attempt < Self.maxAttempts - 1 else { throw error }
