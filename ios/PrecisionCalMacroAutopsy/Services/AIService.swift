@@ -172,18 +172,19 @@ nonisolated final class AIService: Sendable {
 
     /// Base URL comes from the build-time environment (toolkit v2). Falls back to the
     /// standard Rork toolkit host when the env var is not injected.
-    private var toolkitURL: String {
+    @MainActor
+    private static var toolkitURL: String {
         let fromEnv = Config.EXPO_PUBLIC_TOOLKIT_URL
         return fromEnv.isEmpty ? "https://toolkit.rork.com" : fromEnv
     }
 
     private let model = "google/gemini-2.5-flash"
-    /// Gateway model fallbacks (toolkit v2): the gateway tries the primary model first,
-    /// then each fallback in order. All are vision-capable Gemini Flash language models
-    /// that accept the same request shape (image input, structured JSON output, seed).
     /// Fixed sampling seed shared by every analysis pass so identical images
     /// produce identical outputs (deterministic sampling, no generative drift).
     private static let deterministicSeed = 7
+    /// Gateway model fallbacks: the gateway tries the primary model first, then each
+    /// fallback in order. All are vision-capable Gemini Flash language models that accept
+    /// the same request shape (image input, structured JSON output, seed).
     private static let fallbackModels = ["google/gemini-2.5-flash-lite", "google/gemini-3-flash"]
 
     @MainActor
@@ -1580,10 +1581,19 @@ nonisolated final class AIService: Sendable {
         if payload["providerOptions"] == nil {
             payload["providerOptions"] = ["gateway": ["models": Self.fallbackModels]]
         }
+        // One idempotency key per logical request: retries within 60s are billed once.
+        let idempotencyKey = UUID().uuidString
         var lastError: Error = AIError.serverError(0)
         for attempt in 0..<Self.maxAttempts {
             do {
-                return try await postChatOnce(body: payload)
+                return try await postChatOnce(body: payload, idempotencyKey: idempotencyKey)
+            } catch let limited as RateLimitedRetry {
+                lastError = AIError.rateLimited
+                guard attempt < Self.maxAttempts - 1 else { throw AIError.rateLimited }
+                if let wait = limited.retryAfter, wait > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(min(wait, 30) * 1_000_000_000))
+                    continue
+                }
             } catch let error as AIError {
                 lastError = error
                 guard Self.isRetryable(error), attempt < Self.maxAttempts - 1 else { throw error }
@@ -1620,8 +1630,12 @@ nonisolated final class AIService: Sendable {
         }
     }
 
-    private func postChatOnce(body: [String: Any]) async throws -> String {
-        guard let url = URL(string: "\(toolkitURL)/v2/vercel/v1/chat/completions") else {
+    /// 429 from the proxy, carrying the server's `Retry-After` (seconds) when present.
+    private struct RateLimitedRetry: Error { let retryAfter: Double? }
+
+    private func postChatOnce(body: [String: Any], idempotencyKey: String) async throws -> String {
+        let baseURL = await MainActor.run { Self.toolkitURL }
+        guard let url = URL(string: "\(baseURL)/v2/vercel/v1/chat/completions") else {
             throw AIError.serverError(0)
         }
         var req = URLRequest(url: url)
@@ -1629,6 +1643,7 @@ nonisolated final class AIService: Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let key = await MainActor.run { Self.secret }
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        req.setValue(idempotencyKey, forHTTPHeaderField: "idempotency-key")
         req.timeoutInterval = 90
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -1639,7 +1654,9 @@ nonisolated final class AIService: Sendable {
         case 401: throw AIError.authError
         case 402: throw AIError.insufficientBalance
         case 413: throw AIError.imageTooLarge
-        case 429: throw AIError.rateLimited
+        case 429:
+            let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+            throw RateLimitedRetry(retryAfter: retryAfter)
         case 400:
             let body = String(data: data, encoding: .utf8) ?? ""
             print("[AIService] HTTP 400: \(body.prefix(800))")
