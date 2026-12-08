@@ -1581,12 +1581,25 @@ nonisolated final class AIService: Sendable {
         if payload["providerOptions"] == nil {
             payload["providerOptions"] = ["gateway": ["models": Self.fallbackModels]]
         }
+        // Every pass returns structured JSON, so hidden "thinking" adds billed output
+        // tokens with little accuracy gain. Disable it unless a caller opted in.
+        if payload["reasoning"] == nil {
+            payload["reasoning"] = ["enabled": false]
+        }
         // One idempotency key per logical request: retries within 60s are billed once.
-        let idempotencyKey = UUID().uuidString
+        var idempotencyKey = UUID().uuidString
         var lastError: Error = AIError.serverError(0)
         for attempt in 0..<Self.maxAttempts {
             do {
                 return try await postChatOnce(body: payload, idempotencyKey: idempotencyKey)
+            } catch let rejected as ReasoningRejected {
+                // A model that requires thinking refused the setting: drop it and resend
+                // with a fresh key (the body changed, so it is a new request).
+                _ = rejected
+                payload.removeValue(forKey: "reasoning")
+                idempotencyKey = UUID().uuidString
+                print("ai_reasoning_rejected retrying_without_reasoning=true")
+                continue
             } catch let limited as RateLimitedRetry {
                 lastError = AIError.rateLimited
                 guard attempt < Self.maxAttempts - 1 else { throw AIError.rateLimited }
@@ -1633,6 +1646,9 @@ nonisolated final class AIService: Sendable {
     /// 429 from the proxy, carrying the server's `Retry-After` (seconds) when present.
     private struct RateLimitedRetry: Error { let retryAfter: Double? }
 
+    /// 400 caused by the `reasoning` setting (a model that cannot turn thinking off).
+    private struct ReasoningRejected: Error {}
+
     private func postChatOnce(body: [String: Any], idempotencyKey: String) async throws -> String {
         let baseURL = await MainActor.run { Self.toolkitURL }
         guard let url = URL(string: "\(baseURL)/v2/vercel/v1/chat/completions") else {
@@ -1646,6 +1662,7 @@ nonisolated final class AIService: Sendable {
         req.setValue(idempotencyKey, forHTTPHeaderField: "idempotency-key")
         req.timeoutInterval = 90
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let sentReasoning = body["reasoning"] != nil
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw AIError.serverError(0) }
@@ -1660,6 +1677,10 @@ nonisolated final class AIService: Sendable {
         case 400:
             let body = String(data: data, encoding: .utf8) ?? ""
             print("[AIService] HTTP 400: \(body.prefix(800))")
+            let lowered = body.lowercased()
+            if sentReasoning, lowered.contains("reasoning") || lowered.contains("thinking") {
+                throw ReasoningRejected()
+            }
             throw AIError.serverError(400)
         default:
             let body = String(data: data, encoding: .utf8) ?? ""
@@ -1671,9 +1692,22 @@ nonisolated final class AIService: Sendable {
                 struct M: Decodable, Sendable { let content: String? }
                 let message: M
             }
+            struct U: Decodable, Sendable {
+                struct D: Decodable, Sendable { let reasoning_tokens: Int? }
+                let prompt_tokens: Int?
+                let completion_tokens: Int?
+                let completion_tokens_details: D?
+            }
             let choices: [C]
+            let model: String?
+            let usage: U?
         }
         let parsed = try JSONDecoder().decode(R.self, from: data)
+        // One line per call so real per-scan cost can be measured from the logs.
+        // Token counts only — no prompt, image or user data.
+        if let u = parsed.usage {
+            print("ai_usage model=\(parsed.model ?? "?") prompt=\(u.prompt_tokens ?? 0) completion=\(u.completion_tokens ?? 0) reasoning=\(u.completion_tokens_details?.reasoning_tokens ?? 0)")
+        }
         return parsed.choices.first?.message.content ?? ""
     }
 
